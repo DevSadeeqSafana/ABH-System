@@ -171,6 +171,10 @@ TROUBLESHOOTING:
           "sync_peer_url": "http://<local machine's address>:5000",
           "sync_shared_key": "<the SAME shared secret from step 1>"
         }
+     (If the online side is deployed on Vercel, it has no writable disk —
+     set these as Environment Variables instead: ABH_SYNC_ROLE=online,
+     ABH_SYNC_PEER_URL, ABH_SYNC_SHARED_KEY. See "DEPLOYING ONLINE TO
+     VERCEL" below.)
 
   4. Restart both. Go to Staff (admin) → Sync to see status and to
      trigger a sync manually with "Sync Now". The local system also
@@ -188,6 +192,50 @@ TROUBLESHOOTING:
 
   Staff logins sync too. If a record is edited on both systems before
   they can sync, the online system's version is always kept.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  DEPLOYING ONLINE TO VERCEL
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  The LOCAL (offline/shop-PC) install always uses SQLite + a local
+  instance/config.json file exactly as described above — nothing in
+  this section changes that.
+
+  Vercel's servers don't have a writable disk, so the ONLINE deployment
+  needs two things SQLite-on-a-shop-PC doesn't: a real database, and its
+  settings supplied as Environment Variables instead of config.json.
+
+  1. DATABASE — add Vercel's own Postgres storage to the project
+     (Vercel dashboard → your project → Storage → Create Database →
+     Postgres). It automatically sets a POSTGRES_URL (or similar)
+     environment variable for you — the app already knows to look for
+     it, nothing else to configure. (Any other Postgres works too, e.g.
+     Neon directly — just set DATABASE_URL to its connection string.)
+
+  2. ENVIRONMENT VARIABLES — in the Vercel project → Settings →
+     Environment Variables, add:
+        ABH_SECRET_KEY        (required — generate with:
+                                python -c "import secrets;print(secrets.token_hex(32))")
+        ABH_SYNC_ROLE          = online          (once ready to link to local)
+        ABH_SYNC_PEER_URL      = http://<local machine's address>:5000
+        ABH_SYNC_SHARED_KEY    = <same value as local's sync_shared_key>
+        ABH_ADMIN_EMAIL, ABH_SMTP_SENDER, ABH_SMTP_APP_PASS
+                               (optional — only if you want the "Forgot
+                                Password" email on the online side too)
+
+  3. Redeploy. The database tables are created automatically on first
+     request — no separate setup command needed. If it's paired with a
+     sync peer (ABH_SYNC_ROLE=online set), it will NOT create its own
+     admin account — it waits to receive the real one from local's first
+     sync (see GO-LIVE ORDER above). If you're not using sync yet, it
+     seeds the default admin (admin / admin1234) like any fresh install.
+
+  KNOWN LIMITATION: login rate-limiting and the forgot-password cooldown
+  are kept in memory, which resets whenever Vercel spins up a fresh
+  instance of the function (this can happen between requests on
+  serverless). This doesn't affect the local install. Not a security
+  hole — just means those specific limits are less strict online than
+  the description elsewhere in this file implies.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   ABH Worldwide Multipurpose Company

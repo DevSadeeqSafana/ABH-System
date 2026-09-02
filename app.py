@@ -26,11 +26,19 @@ import requests
 # secret_key is auto-generated on first run and persisted to instance/config.json
 # (that file is gitignored). Email credentials are optional and can be supplied
 # via environment variables or the same local config file.
+#
+# On Vercel (or any serverless host) the filesystem is read-only outside a
+# wiped-per-invocation /tmp, so none of this file I/O can happen there — ON_VERCEL
+# detects that (Vercel sets this env var on every deployment) and every setting
+# below falls back to plain environment variables instead, with no disk writes.
+ON_VERCEL = bool(os.environ.get('VERCEL'))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 INSTANCE_DIR = os.path.join(BASE_DIR, 'instance')
 CONFIG_PATH = os.path.join(INSTANCE_DIR, 'config.json')
 
 def _load_local_config():
+    if ON_VERCEL:
+        return {}
     os.makedirs(INSTANCE_DIR, exist_ok=True)
     cfg = {}
     if os.path.exists(CONFIG_PATH):
@@ -48,7 +56,20 @@ def _load_local_config():
 _local_cfg = _load_local_config()
 
 app = Flask(__name__)
-app.secret_key = os.environ.get('ABH_SECRET_KEY') or _local_cfg['secret_key']
+_secret_key = os.environ.get('ABH_SECRET_KEY') or _local_cfg.get('secret_key')
+if not _secret_key:
+    # On Vercel there's nowhere to persist an auto-generated key, and a fresh
+    # random one per cold start would silently log everyone out constantly
+    # (Flask sessions are cookies signed with this value) — fail loudly
+    # instead, so the real cause shows up in Vercel's function logs rather
+    # than a confusing wall of "please log in again".
+    raise RuntimeError(
+        'ABH_SECRET_KEY environment variable is required on Vercel (or any '
+        'read-only deployment) — generate one with: '
+        'python -c "import secrets;print(secrets.token_hex(32))" '
+        'and set it in the project\'s Environment Variables.'
+    )
+app.secret_key = _secret_key
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=12)
@@ -62,7 +83,20 @@ SMTP_SENDER     = os.environ.get('ABH_SMTP_SENDER', _local_cfg.get('smtp_sender'
 SMTP_APP_PASS   = os.environ.get('ABH_SMTP_APP_PASS', _local_cfg.get('smtp_app_pass', ''))
 SMTP_HOST       = os.environ.get('ABH_SMTP_HOST', _local_cfg.get('smtp_host', 'smtp.gmail.com'))
 SMTP_PORT       = int(os.environ.get('ABH_SMTP_PORT', _local_cfg.get('smtp_port', 587)))
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///abh_worldwide.db'
+
+# ─── DATABASE ─────────────────────────────────────────────
+# Postgres (Vercel Postgres / Neon) when available via env var, else the
+# local SQLite file used by the offline/LAN deployment — unchanged.
+_db_url = (os.environ.get('DATABASE_URL') or os.environ.get('POSTGRES_URL')
+           or os.environ.get('POSTGRES_URL_NON_POOLING'))
+if _db_url:
+    # SQLAlchemy 1.4+ dropped the old "postgres://" scheme alias that
+    # Neon/Heroku-style connection strings still hand out.
+    if _db_url.startswith('postgres://'):
+        _db_url = _db_url.replace('postgres://', 'postgresql://', 1)
+    app.config['SQLALCHEMY_DATABASE_URI'] = _db_url
+else:
+    app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///abh_worldwide.db'
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 db = SQLAlchemy(app)
 
@@ -1167,9 +1201,20 @@ def get_local_ip():
     except Exception:
         return '127.0.0.1'
 
+# On Vercel, app.py is imported to get the WSGI `app` object — it never runs
+# as __main__, so the local-only startup block below never executes there.
+# db.create_all()/seed() are idempotent (create_all only adds missing
+# tables; seed only inserts an admin if none exists), so it's safe to run
+# them on every cold start rather than needing a separate one-time setup step.
+if ON_VERCEL:
+    with app.app_context():
+        db.create_all()
+        seed()
+
 if __name__ == '__main__':
     with app.app_context():
-        migrate_db()
+        if not _db_url:  # SQLite (local/offline) only — Postgres starts empty via create_all
+            migrate_db()
         db.create_all()
         seed()
     import webbrowser, threading
