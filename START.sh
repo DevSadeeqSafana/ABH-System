@@ -14,7 +14,17 @@ if ! command -v python3 &>/dev/null; then
 fi
 
 echo "  Installing dependencies..."
-pip3 install flask flask-sqlalchemy werkzeug --quiet 2>/dev/null
+if ! pip3 install -r requirements.txt --quiet; then
+    echo "  [WARNING] One or more optional packages failed to install (usually"
+    echo "  just psycopg2-binary, only needed for the online/Postgres side -"
+    echo "  this computer doesn't need it). Retrying with just what this"
+    echo "  computer actually needs to run..."
+    if ! pip3 install flask flask-sqlalchemy werkzeug pyscrypt requests --quiet; then
+        echo ""
+        echo "  [ERROR] Setup failed. Check your internet connection and try again."
+        exit 1
+    fi
+fi
 
 echo "  Starting server..."
 echo ""

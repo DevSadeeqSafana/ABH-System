@@ -22,7 +22,21 @@ if errorlevel 1 (
 )
 
 echo  Setting up... please wait...
-pip install flask flask-sqlalchemy werkzeug --quiet --disable-pip-version-check 2>nul
+pip install -r requirements.txt --quiet --disable-pip-version-check
+if errorlevel 1 (
+    echo  [WARNING] One or more optional packages failed to install ^(this is
+    echo  usually just psycopg2-binary, only needed for the online/Postgres
+    echo  side ^- this computer doesn't need it^). Retrying with just what
+    echo  this computer actually needs to run...
+    pip install flask flask-sqlalchemy werkzeug pyscrypt requests --quiet --disable-pip-version-check
+    if errorlevel 1 (
+        echo.
+        echo  [ERROR] Setup failed. Check your internet connection and try again.
+        echo.
+        pause
+        exit /b
+    )
+)
 
 echo  Starting server...
 echo.
