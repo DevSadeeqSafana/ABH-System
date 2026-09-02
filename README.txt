@@ -142,6 +142,54 @@ TROUBLESHOOTING:
   and regenerate it in your Google Account immediately.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  OFFLINE/ONLINE SYNC
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  You can link a LOCAL (offline-capable, e.g. a shop PC) install and an
+  ONLINE (hosted) install of this same system so they share data:
+
+    - Edits made online flow down to the local copy.
+    - Edits made offline flow up once the local PC is back online.
+    - If the same record was changed on both sides, ONLINE always wins.
+
+  SETUP (do this once, on BOTH machines):
+
+  1. Generate one shared secret (any long random string works) — this
+     is what lets the two systems trust each other. Example, from a
+     terminal: python -c "import secrets;print(secrets.token_hex(24))"
+
+  2. On the LOCAL (offline) machine, edit/create instance/config.json:
+        {
+          "sync_role": "local",
+          "sync_peer_url": "https://your-online-system-url",
+          "sync_shared_key": "<the shared secret from step 1>"
+        }
+
+  3. On the ONLINE (hosted) machine, edit/create instance/config.json:
+        {
+          "sync_role": "online",
+          "sync_peer_url": "http://<local machine's address>:5000",
+          "sync_shared_key": "<the SAME shared secret from step 1>"
+        }
+
+  4. Restart both. Go to Staff (admin) → Sync to see status and to
+     trigger a sync manually with "Sync Now". The local system also
+     syncs automatically in the background every 5 minutes whenever it
+     has internet access.
+
+  GO-LIVE ORDER MATTERS:
+  If the local system already has your real business data and the
+  online system is brand new, log in and use the LOCAL system first,
+  then click "Sync Now" there. The online system deliberately does NOT
+  create its own admin account when paired with a peer — it waits to
+  receive the real one from local, so the two systems don't end up
+  with two different "admin" accounts. Until that first sync completes,
+  the online login page won't have a working account yet.
+
+  Staff logins sync too. If a record is edited on both systems before
+  they can sync, the online system's version is always kept.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   ABH Worldwide Multipurpose Company
   Built with Python Flask + SQLite
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

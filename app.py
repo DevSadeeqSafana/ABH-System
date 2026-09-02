@@ -9,16 +9,17 @@ if not hasattr(hashlib, 'scrypt'):
     except ImportError:
         pass
 
-from flask import Flask, render_template, request, jsonify, session, redirect, url_for
+from flask import Flask, render_template, request, jsonify, session, redirect, url_for, abort
 from flask_sqlalchemy import SQLAlchemy
 from werkzeug.security import generate_password_hash, check_password_hash
 
 from datetime import datetime, date, timedelta
 from functools import wraps
 from collections import defaultdict
-import os, random, string, smtplib, json, secrets, time
+import os, random, string, smtplib, json, secrets, time, uuid, threading
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
+import requests
 
 # ─── LOCAL CONFIG (secrets live outside source control) ────
 # Never hardcode secrets in source: this file is often shared/committed publicly.
@@ -65,6 +66,19 @@ app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///abh_worldwide.db'
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 db = SQLAlchemy(app)
 
+# ─── OFFLINE/ONLINE SYNC CONFIG ────────────────────────────
+# Set these in instance/config.json to link this deployment to its peer:
+#   { "sync_role": "local" or "online",
+#     "sync_peer_url": "https://the-other-side",
+#     "sync_shared_key": "..." }
+# sync_shared_key must be identical on both sides (copy it by hand once);
+# it authenticates the two servers to each other, separate from user logins.
+SYNC_ROLE       = os.environ.get('ABH_SYNC_ROLE', _local_cfg.get('sync_role', ''))
+SYNC_PEER_URL   = os.environ.get('ABH_SYNC_PEER_URL', _local_cfg.get('sync_peer_url', '')).rstrip('/')
+SYNC_SHARED_KEY = os.environ.get('ABH_SYNC_SHARED_KEY', _local_cfg.get('sync_shared_key', ''))
+SYNC_TABLES = ['category', 'product', 'user', 'customer', 'sale', 'sale_item', 'debt_payment']
+SYNC_INTERVAL_SEC = 300  # background auto-sync cadence on the local side
+
 # ─── SIMPLE IN-MEMORY RATE LIMITING ────────────────────────
 # Lightweight, no extra dependency: fine for a single-process LAN app.
 _login_attempts = defaultdict(list)
@@ -87,6 +101,7 @@ def _too_many_login_attempts(ip):
 
 class User(db.Model):
     id = db.Column(db.Integer, primary_key=True)
+    uid = db.Column(db.String(36), unique=True, index=True, default=lambda: str(uuid.uuid4()))
     full_name = db.Column(db.String(100), nullable=False)
     username = db.Column(db.String(50), unique=True, nullable=False)
     password_hash = db.Column(db.String(200), nullable=False)
@@ -94,17 +109,23 @@ class User(db.Model):
     phone = db.Column(db.String(20), default='')
     active = db.Column(db.Boolean, default=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    deleted_at = db.Column(db.DateTime, nullable=True)
     def set_password(self, pw): self.password_hash = generate_password_hash(pw, method='pbkdf2:sha256')
     def check_password(self, pw): return check_password_hash(self.password_hash, pw)
 
 class Category(db.Model):
     id = db.Column(db.Integer, primary_key=True)
+    uid = db.Column(db.String(36), unique=True, index=True, default=lambda: str(uuid.uuid4()))
     name = db.Column(db.String(100), unique=True, nullable=False)
     description = db.Column(db.String(200), default='')
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    deleted_at = db.Column(db.DateTime, nullable=True)
     products = db.relationship('Product', backref='cat', lazy=True)
 
 class Product(db.Model):
     id = db.Column(db.Integer, primary_key=True)
+    uid = db.Column(db.String(36), unique=True, index=True, default=lambda: str(uuid.uuid4()))
     name = db.Column(db.String(150), nullable=False)
     category_id = db.Column(db.Integer, db.ForeignKey('category.id'), nullable=False)
     unit_type = db.Column(db.String(50), default='Pieces')
@@ -116,6 +137,8 @@ class Product(db.Model):
     supplier_name = db.Column(db.String(100), default='')
     active = db.Column(db.Boolean, default=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    deleted_at = db.Column(db.DateTime, nullable=True)
 
     @property
     def amount_remaining(self): return max(0, self.total_cost - self.amount_paid)
@@ -152,6 +175,7 @@ class Product(db.Model):
 
 class Customer(db.Model):
     id = db.Column(db.Integer, primary_key=True)
+    uid = db.Column(db.String(36), unique=True, index=True, default=lambda: str(uuid.uuid4()))
     first_name = db.Column(db.String(80), nullable=False)
     last_name = db.Column(db.String(80), nullable=False)
     other_names = db.Column(db.String(80), default='')
@@ -161,6 +185,8 @@ class Customer(db.Model):
     address = db.Column(db.String(200), default='')
     active = db.Column(db.Boolean, default=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    deleted_at = db.Column(db.DateTime, nullable=True)
     @property
     def full_name(self): return f"{self.first_name} {self.last_name}"
     @property
@@ -168,6 +194,7 @@ class Customer(db.Model):
 
 class Sale(db.Model):
     id = db.Column(db.Integer, primary_key=True)
+    uid = db.Column(db.String(36), unique=True, index=True, default=lambda: str(uuid.uuid4()))
     receipt_no = db.Column(db.String(20), unique=True, nullable=False)
     customer_id = db.Column(db.Integer, db.ForeignKey('customer.id'), nullable=True)
     staff_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
@@ -178,6 +205,7 @@ class Sale(db.Model):
     payment_method = db.Column(db.String(20), default='Cash')  # Cash / Transfer / POS
     notes = db.Column(db.String(300), default='')
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     edited_at = db.Column(db.DateTime, nullable=True)
     edited_by = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=True)
     items = db.relationship('SaleItem', backref='sale', lazy=True, cascade='all, delete-orphan')
@@ -187,6 +215,7 @@ class Sale(db.Model):
 
 class SaleItem(db.Model):
     id = db.Column(db.Integer, primary_key=True)
+    uid = db.Column(db.String(36), unique=True, index=True, default=lambda: str(uuid.uuid4()))
     sale_id = db.Column(db.Integer, db.ForeignKey('sale.id'), nullable=False)
     product_id = db.Column(db.Integer, db.ForeignKey('product.id'), nullable=False)
     product_name = db.Column(db.String(150))
@@ -194,16 +223,197 @@ class SaleItem(db.Model):
     unit_price = db.Column(db.Float, default=0)
     original_price = db.Column(db.Float, default=0)
     total = db.Column(db.Float, default=0)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     product = db.relationship('Product', backref='sale_items')
 
 class DebtPayment(db.Model):
     id = db.Column(db.Integer, primary_key=True)
+    uid = db.Column(db.String(36), unique=True, index=True, default=lambda: str(uuid.uuid4()))
     sale_id = db.Column(db.Integer, db.ForeignKey('sale.id'), nullable=False)
     customer_id = db.Column(db.Integer, db.ForeignKey('customer.id'), nullable=False)
     amount = db.Column(db.Float, nullable=False)
     recorded_by = db.Column(db.Integer, db.ForeignKey('user.id'))
     notes = db.Column(db.String(200), default='')
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+class SyncState(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    table_name = db.Column(db.String(50), unique=True, nullable=False)
+    last_synced_at = db.Column(db.DateTime, nullable=True)   # newest updated_at pulled from peer
+    last_pushed_at = db.Column(db.DateTime, nullable=True)   # newest updated_at pushed to peer
+    last_run_at = db.Column(db.DateTime, nullable=True)
+    last_error = db.Column(db.String(500), default='')
+
+# ─── SYNC ENGINE ────────────────────────────────────────────
+# Pushes/pulls rows between this deployment and its peer (see SYNC_ROLE/
+# SYNC_PEER_URL/SYNC_SHARED_KEY above). Rows are matched across the two
+# independent databases by `uid`, never by local integer id. Foreign keys
+# are translated to the referenced row's `uid` on the wire and resolved
+# back to a local id on the receiving side.
+
+SYNC_MODELS = {
+    'category': Category, 'product': Product, 'user': User,
+    'customer': Customer, 'sale': Sale, 'sale_item': SaleItem,
+    'debt_payment': DebtPayment,
+}
+# {table: {fk_column: referenced_table}}
+SYNC_FK = {
+    'product': {'category_id': 'category'},
+    'sale': {'customer_id': 'customer', 'staff_id': 'user', 'edited_by': 'user'},
+    'sale_item': {'sale_id': 'sale', 'product_id': 'product'},
+    'debt_payment': {'sale_id': 'sale', 'customer_id': 'customer', 'recorded_by': 'user'},
+}
+
+def _check_sync_auth():
+    key = request.headers.get('X-Sync-Key', '')
+    if not SYNC_SHARED_KEY or key != SYNC_SHARED_KEY:
+        abort(401)
+
+def _row_to_sync_dict(table, row):
+    """Serialize a row for the wire: drop local id, turn FK ids into peer-resolvable uids."""
+    model = SYNC_MODELS[table]
+    fk_map = SYNC_FK.get(table, {})
+    out = {}
+    for col in model.__table__.columns:
+        name = col.name
+        if name == 'id':
+            continue
+        val = getattr(row, name)
+        if name in fk_map:
+            ref = SYNC_MODELS[fk_map[name]].query.get(val) if val is not None else None
+            out[name + '_uid'] = ref.uid if ref else None
+            continue
+        if isinstance(val, datetime):
+            val = val.isoformat()
+        out[name] = val
+    return out
+
+def _apply_sync_row(table, data):
+    """Upsert one incoming row by uid. Returns 'inserted' / 'updated' / 'skipped'."""
+    model = SYNC_MODELS[table]
+    fk_map = SYNC_FK.get(table, {})
+    col_types = {c.name: c.type for c in model.__table__.columns}
+    row_uid = data['uid']
+
+    resolved = {}
+    for name, ref_table in fk_map.items():
+        ref_uid = data.get(name + '_uid')
+        if ref_uid is None:
+            resolved[name] = None
+        else:
+            ref_row = SYNC_MODELS[ref_table].query.filter_by(uid=ref_uid).first()
+            if not ref_row:
+                return 'skipped'  # peer's referenced row hasn't arrived yet — retry next sync pass
+            resolved[name] = ref_row.id
+
+    plain_fields = {}
+    for key, val in data.items():
+        if key == 'uid' or key in fk_map or key.endswith('_uid'):
+            continue
+        if val is not None and isinstance(col_types.get(key), db.DateTime):
+            val = datetime.fromisoformat(val)
+        plain_fields[key] = val
+
+    existing = model.query.filter_by(uid=row_uid).first()
+    if existing is None:
+        db.session.add(model(uid=row_uid, **plain_fields, **resolved))
+        return 'inserted'
+    for k, v in {**plain_fields, **resolved}.items():
+        setattr(existing, k, v)
+    return 'updated'
+
+def _sync_configured():
+    return bool(SYNC_ROLE and SYNC_PEER_URL and SYNC_SHARED_KEY)
+
+def run_sync():
+    """Push local-only changes up (local role only), then pull the peer's changes down.
+    Safe to call repeatedly — each table tracks its own high-water mark in SyncState."""
+    if not _sync_configured():
+        return {'success': False, 'error': 'Sync is not configured — set sync_role, sync_peer_url and sync_shared_key in instance/config.json'}
+    headers = {'X-Sync-Key': SYNC_SHARED_KEY, 'Content-Type': 'application/json'}
+    try:
+        r = requests.get(f'{SYNC_PEER_URL}/api/sync/ping', headers=headers, timeout=8)
+        r.raise_for_status()
+    except Exception as e:
+        return {'success': False, 'error': f'Peer unreachable: {e}'}
+
+    summary = {}
+    for table in SYNC_TABLES:
+        state = SyncState.query.filter_by(table_name=table).first()
+        if not state:
+            state = SyncState(table_name=table)
+            db.session.add(state)
+            db.session.commit()
+        pushed = pulled = rejected = 0
+        errors = []
+        model = SYNC_MODELS[table]
+
+        if SYNC_ROLE == 'local':
+            try:
+                q = model.query
+                if state.last_pushed_at:
+                    q = q.filter(model.updated_at > state.last_pushed_at)
+                rows = q.order_by(model.updated_at.asc()).all()
+                if rows:
+                    # 'as_of' is our last full pull watermark for this table: the receiving
+                    # side uses it to tell a genuine conflict (peer changed the row AFTER
+                    # this) from a normal update (peer's row is exactly what we last saw).
+                    as_of = state.last_synced_at.isoformat() if state.last_synced_at else None
+                    payload = {'table': table, 'as_of': as_of, 'rows': [_row_to_sync_dict(table, r) for r in rows]}
+                    resp = requests.post(f'{SYNC_PEER_URL}/api/sync/push', json=payload, headers=headers, timeout=30)
+                    resp.raise_for_status()
+                    res = resp.json().get('results', {})
+                    pushed = res.get('inserted', 0) + res.get('updated', 0)
+                    rejected = res.get('rejected', 0) + res.get('skipped', 0)
+                    state.last_pushed_at = max(r.updated_at for r in rows)
+            except Exception as e:
+                errors.append(f'push failed: {e}')
+
+        try:
+            cursor_since = state.last_synced_at.isoformat() if state.last_synced_at else None
+            while True:
+                params = {'table': table}
+                if cursor_since:
+                    params['since'] = cursor_since
+                resp = requests.get(f'{SYNC_PEER_URL}/api/sync/pull', params=params, headers=headers, timeout=30)
+                resp.raise_for_status()
+                body = resp.json()
+                batch = body.get('rows', [])
+                if not batch:
+                    break
+                for row_data in batch:
+                    try:
+                        _apply_sync_row(table, row_data)
+                        db.session.commit()
+                        pulled += 1
+                    except Exception:
+                        db.session.rollback()
+                        rejected += 1
+                cursor_since = max(rd['updated_at'] for rd in batch if rd.get('updated_at'))
+                state.last_synced_at = datetime.fromisoformat(cursor_since)
+                db.session.commit()
+                if not body.get('has_more'):
+                    break
+        except Exception as e:
+            errors.append(f'pull failed: {e}')
+
+        state.last_run_at = datetime.utcnow()
+        state.last_error = '; '.join(errors)
+        db.session.commit()
+        summary[table] = {'pushed': pushed, 'pulled': pulled, 'rejected': rejected, 'error': state.last_error}
+    return {'success': True, 'summary': summary}
+
+def _sync_loop():
+    """Repeating background sync — local role only. Mirrors the existing browser-open Timer pattern.
+    Runs on its own thread (via threading.Timer), so it must push its own app context."""
+    try:
+        if SYNC_ROLE == 'local' and _sync_configured():
+            with app.app_context():
+                run_sync()
+    except Exception as e:
+        print(f'Sync loop error: {e}')
+    threading.Timer(SYNC_INTERVAL_SEC, _sync_loop).start()
 
 # ─── DECORATORS ───────────────────────────────────────────
 
@@ -451,7 +661,7 @@ def api_products():
 def api_product(pid):
     p = Product.query.get_or_404(pid)
     if request.method == 'DELETE':
-        p.active = False; db.session.commit()
+        p.active = False; p.deleted_at = datetime.utcnow(); db.session.commit()
         return jsonify({'success':True})
     if request.method == 'GET':
         return jsonify(p.to_dict())
@@ -496,7 +706,7 @@ def api_customers():
 def api_customer(cid):
     c = Customer.query.get_or_404(cid)
     if request.method == 'DELETE':
-        c.active = False; db.session.commit(); return jsonify({'success':True})
+        c.active = False; c.deleted_at = datetime.utcnow(); db.session.commit(); return jsonify({'success':True})
     d = request.get_json()
     for f in ['first_name','last_name','other_names','shop_name','nickname','phone','address']:
         if f in d: setattr(c, f, d[f])
@@ -773,11 +983,105 @@ def api_reports():
         'products': [p.to_dict() for p in prods]
     })
 
+# ─── API: SYNC (offline/online) ────────────────────────────
+# The three routes below authenticate via the X-Sync-Key header (a secret
+# shared between the two deployments) — they are server-to-server, not
+# user-facing, so they deliberately don't use login_required.
+
+@app.route('/api/sync/ping')
+def api_sync_ping():
+    _check_sync_auth()
+    return jsonify({'success': True, 'role': SYNC_ROLE})
+
+@app.route('/api/sync/pull')
+def api_sync_pull():
+    _check_sync_auth()
+    table = request.args.get('table', '')
+    model = SYNC_MODELS.get(table)
+    if not model:
+        return jsonify({'error': 'unknown table'}), 400
+    q = model.query
+    since = request.args.get('since')
+    if since:
+        q = q.filter(model.updated_at > datetime.fromisoformat(since))
+    rows = q.order_by(model.updated_at.asc()).limit(500).all()
+    return jsonify({
+        'rows': [_row_to_sync_dict(table, r) for r in rows],
+        'has_more': len(rows) == 500,
+    })
+
+@app.route('/api/sync/push', methods=['POST'])
+def api_sync_push():
+    _check_sync_auth()
+    d = request.get_json()
+    table = d.get('table', '')
+    model = SYNC_MODELS.get(table)
+    if not model:
+        return jsonify({'error': 'unknown table'}), 400
+    # 'as_of': the pusher's last full-pull watermark for this table — i.e. "this is
+    # everything I knew about your side as of this moment". Comparing THIS (not the
+    # incoming row's own new timestamp) against our current row is what distinguishes
+    # a genuine conflict (we changed the row after the pusher last saw it) from an
+    # ordinary update (we haven't touched it since) — a plain "most recent edit wins"
+    # would let a later local edit beat an earlier online one, which is backwards from
+    # "online always wins", and rejecting every push to an existing uid would mean a
+    # record could only ever sync once. Neither is what we want.
+    as_of = datetime.fromisoformat(d['as_of']) if d.get('as_of') else None
+    results = {'inserted': 0, 'updated': 0, 'skipped': 0, 'rejected': 0}
+    for row_data in d.get('rows', []):
+        existing = model.query.filter_by(uid=row_data.get('uid')).first()
+        if existing is not None and SYNC_ROLE == 'online':
+            if existing.updated_at and (not as_of or existing.updated_at > as_of):
+                results['rejected'] += 1
+                continue
+        # Commit per-row: a bad row (e.g. a unique-constraint clash) must not
+        # poison the whole batch — roll back just that row and keep going.
+        try:
+            outcome = _apply_sync_row(table, row_data)
+            db.session.commit()
+            results[outcome] = results.get(outcome, 0) + 1
+        except Exception:
+            db.session.rollback()
+            results['rejected'] += 1
+    return jsonify({'success': True, 'results': results})
+
+@app.route('/api/sync/status')
+@login_required
+@admin_required
+def api_sync_status():
+    states = {s.table_name: s for s in SyncState.query.all()}
+    return jsonify({
+        'role': SYNC_ROLE,
+        'peer_url': SYNC_PEER_URL,
+        'configured': _sync_configured(),
+        'tables': [{
+            'table': t,
+            'last_synced_at': states[t].last_synced_at.isoformat() if t in states and states[t].last_synced_at else None,
+            'last_pushed_at': states[t].last_pushed_at.isoformat() if t in states and states[t].last_pushed_at else None,
+            'last_run_at': states[t].last_run_at.isoformat() if t in states and states[t].last_run_at else None,
+            'last_error': states[t].last_error if t in states else '',
+        } for t in SYNC_TABLES],
+    })
+
+@app.route('/api/sync/run-now', methods=['POST'])
+@login_required
+@admin_required
+def api_sync_run_now():
+    return jsonify(run_sync())
+
 # ─── SEED ─────────────────────────────────────────────────
 
 def seed():
     """Create the Super Admin account on first run only. No sample data."""
     if User.query.first(): return
+    if SYNC_ROLE == 'online' and _sync_configured():
+        # This deployment is the online half of a sync pair and staff accounts
+        # sync: don't invent a placeholder admin here — it would collide with
+        # (and block syncing) the real admin account the local side pushes up
+        # on its first sync. Log in on the local system first.
+        print("ℹ️  Sync is configured (role=online) — skipping local admin creation.")
+        print("   Log in on the LOCAL system and let it sync up to create your admin account here.")
+        return
     admin = User(full_name='Super Admin', username='admin', role='admin', phone='')
     admin.set_password('admin1234')
     db.session.add(admin)
@@ -814,6 +1118,32 @@ def migrate_db():
             cur.execute("ALTER TABLE sale ADD COLUMN edited_by INTEGER")
             conn.commit()
             print("✅ Migrated: added edited_by column to sale table")
+
+        # Sync support: uid/updated_at (all syncable tables) + deleted_at (soft-delete tables)
+        sync_tables = {
+            'user': ['uid', 'updated_at', 'deleted_at'],
+            'category': ['uid', 'updated_at', 'deleted_at'],
+            'product': ['uid', 'updated_at', 'deleted_at'],
+            'customer': ['uid', 'updated_at', 'deleted_at'],
+            'sale': ['uid', 'updated_at'],
+            'sale_item': ['uid', 'updated_at'],
+            'debt_payment': ['uid', 'updated_at'],
+        }
+        col_types = {'uid': 'VARCHAR(36)', 'updated_at': 'DATETIME', 'deleted_at': 'DATETIME'}
+        for table, needed in sync_tables.items():
+            cur.execute(f"PRAGMA table_info({table})")
+            tcols = [row[1] for row in cur.fetchall()]
+            for col in needed:
+                if col not in tcols:
+                    cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_types[col]}")
+                    conn.commit()
+                    print(f"✅ Migrated: added {col} column to {table} table")
+            if 'uid' not in tcols:
+                cur.execute(f"SELECT id FROM {table} WHERE uid IS NULL")
+                for (rid,) in cur.fetchall():
+                    cur.execute(f"UPDATE {table} SET uid=? WHERE id=?", (str(uuid.uuid4()), rid))
+                conn.commit()
+
         # Check if default admin has scrypt hash and update it to pbkdf2 to avoid 25s slow startup login
         cur.execute("SELECT password_hash FROM user WHERE username='admin'")
         row = cur.fetchone()
@@ -849,6 +1179,9 @@ if __name__ == '__main__':
     network_url = f'http://{local_ip}:{port}'
     # Open browser on this machine after 1.5s
     threading.Timer(1.5, lambda: webbrowser.open(local_url)).start()
+    # Start background offline/online sync (local role only; no-op if unconfigured)
+    if SYNC_ROLE == 'local':
+        threading.Timer(5, _sync_loop).start()
     # Write a network shortcut file other devices can use
     try:
         with open('CONNECT_FROM_OTHER_DEVICE.html', 'w') as f:

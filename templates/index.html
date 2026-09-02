@@ -1540,6 +1540,54 @@
             </div>
           </div>
 
+          <!-- ══ SYNC ══ -->
+          <div class="page" id="page-sync">
+            <div id="sync-unconfigured" class="alert alert-info" style="display: none">
+              <i class="fas fa-circle-info me-1"></i>
+              Sync isn't set up on this deployment. Add
+              <code>sync_role</code>, <code>sync_peer_url</code> and
+              <code>sync_shared_key</code> to
+              <code>instance/config.json</code> (same value on both the
+              local and online systems) and restart — see README.txt.
+            </div>
+            <div id="sync-configured" style="display: none">
+              <div class="card mb-3">
+                <div
+                  class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2"
+                >
+                  <span
+                    >This system is the
+                    <strong id="sync-role-lbl">—</strong> side, paired with
+                    <code id="sync-peer-lbl">—</code></span
+                  >
+                  <button class="btn btn-primary btn-sm" onclick="runSyncNow()" id="sync-now-btn">
+                    <i class="fas fa-rotate me-1"></i>Sync Now
+                  </button>
+                </div>
+                <div class="card-body">
+                  <div id="sync-msg"></div>
+                </div>
+              </div>
+              <div class="card">
+                <div class="card-header"><span>Per-table status</span></div>
+                <div class="tw">
+                  <table class="table tbl mb-0">
+                    <thead>
+                      <tr>
+                        <th>Table</th>
+                        <th>Last synced from peer</th>
+                        <th>Last pushed to peer</th>
+                        <th>Last run</th>
+                        <th>Last error</th>
+                      </tr>
+                    </thead>
+                    <tbody id="sync-rows"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <!-- ══ RECEIPTS ══ -->
           <div class="page" id="page-receipts">
             <div class="card">
@@ -2537,6 +2585,7 @@
         },
         { id: "reports", label: "Reports", icon: "fas fa-chart-pie" },
         { id: "staff", label: "Staff", icon: "fas fa-id-badge", sec: "MANAGE" },
+        { id: "sync", label: "Sync", icon: "fas fa-rotate" },
         { id: "profile", label: "My Profile", icon: "fas fa-user-circle" },
       ];
       const STAFF_NAV = [
@@ -2563,6 +2612,7 @@
         debts: "Debt Manager",
         reports: "Reports & Analytics",
         staff: "Staff Management",
+        sync: "Offline/Online Sync",
         profile: "My Profile",
       };
 
@@ -2618,6 +2668,7 @@
           debts: loadDebtsPage,
           reports: loadReports,
           staff: loadStaff,
+          sync: loadSyncPage,
           profile: loadProf,
         };
         if (loaders[page]) loaders[page]();
@@ -3582,6 +3633,48 @@
       async function togStaff(id, active) {
         await api(`/api/staff/${id}`, "PUT", { active });
         loadStaff();
+      }
+
+      // ════════════════════════════════════════
+      // SYNC (offline/online)
+      // ════════════════════════════════════════
+      async function loadSyncPage() {
+        const s = await api("/api/sync/status");
+        if (!s.configured) {
+          $("sync-unconfigured").style.display = "block";
+          $("sync-configured").style.display = "none";
+          return;
+        }
+        $("sync-unconfigured").style.display = "none";
+        $("sync-configured").style.display = "block";
+        $("sync-role-lbl").textContent = s.role === "online" ? "ONLINE" : "LOCAL";
+        $("sync-peer-lbl").textContent = s.peer_url;
+        $("sync-rows").innerHTML = s.tables
+          .map(
+            (t) =>
+              `<tr><td style="font-weight:600">${esc(t.table)}</td><td style="font-size:.78rem">${t.last_synced_at ? fDT(t.last_synced_at) : "Never"}</td><td style="font-size:.78rem">${t.last_pushed_at ? fDT(t.last_pushed_at) : "Never"}</td><td style="font-size:.78rem">${t.last_run_at ? fDT(t.last_run_at) : "Never"}</td><td style="font-size:.72rem;color:var(--dn)">${esc(t.last_error) || ""}</td></tr>`,
+          )
+          .join("");
+      }
+      async function runSyncNow() {
+        const btn = $("sync-now-btn");
+        btn.disabled = true;
+        $("sync-msg").innerHTML =
+          '<div class="alert alert-info py-2 px-3 mb-0" style="font-size:.8rem"><i class="fas fa-spinner fa-spin me-1"></i>Syncing…</div>';
+        const r = await api("/api/sync/run-now", "POST", {});
+        btn.disabled = false;
+        if (!r.success) {
+          $("sync-msg").innerHTML =
+            `<div class="alert alert-danger py-2 px-3 mb-0" style="font-size:.8rem"><i class="fas fa-circle-exclamation me-1"></i>${esc(r.error || "Sync failed")}</div>`;
+          return;
+        }
+        const vals = Object.values(r.summary);
+        const totalPushed = vals.reduce((a, t) => a + t.pushed, 0);
+        const totalPulled = vals.reduce((a, t) => a + t.pulled, 0);
+        const totalRejected = vals.reduce((a, t) => a + t.rejected, 0);
+        $("sync-msg").innerHTML =
+          `<div class="alert alert-success py-2 px-3 mb-0" style="font-size:.8rem"><i class="fas fa-check-circle me-1"></i>Done — ${totalPushed} pushed, ${totalPulled} pulled${totalRejected ? `, ${totalRejected} conflicts kept online's version` : ""}.</div>`;
+        loadSyncPage();
       }
 
       // ════════════════════════════════════════
