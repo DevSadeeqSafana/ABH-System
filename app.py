@@ -13,24 +13,75 @@ from flask import Flask, render_template, request, jsonify, session, redirect, u
 from flask_sqlalchemy import SQLAlchemy
 from werkzeug.security import generate_password_hash, check_password_hash
 
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from functools import wraps
-import os, random, string, smtplib
+from collections import defaultdict
+import os, random, string, smtplib, json, secrets, time
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
+# ─── LOCAL CONFIG (secrets live outside source control) ────
+# Never hardcode secrets in source: this file is often shared/committed publicly.
+# secret_key is auto-generated on first run and persisted to instance/config.json
+# (that file is gitignored). Email credentials are optional and can be supplied
+# via environment variables or the same local config file.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+INSTANCE_DIR = os.path.join(BASE_DIR, 'instance')
+CONFIG_PATH = os.path.join(INSTANCE_DIR, 'config.json')
+
+def _load_local_config():
+    os.makedirs(INSTANCE_DIR, exist_ok=True)
+    cfg = {}
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH) as f:
+                cfg = json.load(f)
+        except Exception:
+            cfg = {}
+    if not cfg.get('secret_key'):
+        cfg['secret_key'] = secrets.token_hex(32)
+        with open(CONFIG_PATH, 'w') as f:
+            json.dump(cfg, f, indent=2)
+    return cfg
+
+_local_cfg = _load_local_config()
+
 app = Flask(__name__)
-app.secret_key = 'abh-worldwide-secret-key-2025'
+app.secret_key = os.environ.get('ABH_SECRET_KEY') or _local_cfg['secret_key']
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=12)
 
 # ─── EMAIL CONFIG ─────────────────────────────────────────
-ADMIN_EMAIL     = 'aliyuabdullahiabubakar02@gmail.com'
-SMTP_SENDER     = 'aliyuabdullahiabubakar02@gmail.com'
-SMTP_APP_PASS   = 'vfjfzzmvidkrsyvv'
-SMTP_HOST       = 'smtp.gmail.com'
-SMTP_PORT       = 587
+# Optional: set via environment variables, or add to instance/config.json:
+#   { "admin_email": "...", "smtp_sender": "...", "smtp_app_pass": "..." }
+# If unset, the "forgot password" email feature is disabled gracefully.
+ADMIN_EMAIL     = os.environ.get('ABH_ADMIN_EMAIL', _local_cfg.get('admin_email', ''))
+SMTP_SENDER     = os.environ.get('ABH_SMTP_SENDER', _local_cfg.get('smtp_sender', ''))
+SMTP_APP_PASS   = os.environ.get('ABH_SMTP_APP_PASS', _local_cfg.get('smtp_app_pass', ''))
+SMTP_HOST       = os.environ.get('ABH_SMTP_HOST', _local_cfg.get('smtp_host', 'smtp.gmail.com'))
+SMTP_PORT       = int(os.environ.get('ABH_SMTP_PORT', _local_cfg.get('smtp_port', 587)))
 app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///abh_worldwide.db'
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 db = SQLAlchemy(app)
+
+# ─── SIMPLE IN-MEMORY RATE LIMITING ────────────────────────
+# Lightweight, no extra dependency: fine for a single-process LAN app.
+_login_attempts = defaultdict(list)
+_forgot_last = {}
+LOGIN_MAX_ATTEMPTS = 6
+LOGIN_WINDOW_SEC = 300
+FORGOT_MIN_INTERVAL_SEC = 120
+
+def _client_ip():
+    return (request.headers.get('X-Forwarded-For', '').split(',')[0].strip()
+            or request.remote_addr or 'unknown')
+
+def _too_many_login_attempts(ip):
+    now = time.time()
+    attempts = [t for t in _login_attempts[ip] if now - t < LOGIN_WINDOW_SEC]
+    _login_attempts[ip] = attempts
+    return len(attempts) >= LOGIN_MAX_ATTEMPTS
 
 # ─── MODELS ───────────────────────────────────────────────
 
@@ -127,9 +178,12 @@ class Sale(db.Model):
     payment_method = db.Column(db.String(20), default='Cash')  # Cash / Transfer / POS
     notes = db.Column(db.String(300), default='')
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    edited_at = db.Column(db.DateTime, nullable=True)
+    edited_by = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=True)
     items = db.relationship('SaleItem', backref='sale', lazy=True, cascade='all, delete-orphan')
     customer = db.relationship('Customer', backref='sales')
-    staff = db.relationship('User', backref='sales')
+    staff = db.relationship('User', backref='sales', foreign_keys=[staff_id])
+    editor = db.relationship('User', foreign_keys=[edited_by])
 
 class SaleItem(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -184,9 +238,13 @@ def index():
 @app.route('/login', methods=['GET','POST'])
 def login():
     if request.method == 'POST':
+        ip = _client_ip()
+        if _too_many_login_attempts(ip):
+            return jsonify({'success': False, 'error': 'Too many failed attempts. Please wait a few minutes and try again.'}), 429
         d = request.get_json()
         user = User.query.filter_by(username=d.get('username','')).first()
         if not user or not user.check_password(d.get('password','')):
+            _login_attempts[ip].append(time.time())
             return jsonify({'success': False, 'error': 'Invalid username or password'})
         # Upgrade old scrypt hash to pbkdf2 to avoid 25s slow login on future requests
         if user.password_hash.startswith('scrypt:'):
@@ -199,6 +257,8 @@ def login():
             return jsonify({'success': False, 'error': 'Use Staff Login for staff accounts'})
         if tab == 'staff' and user.role == 'admin':
             return jsonify({'success': False, 'error': 'Use Admin Login for the admin account'})
+        _login_attempts[ip] = []
+        session.permanent = True
         session['user_id'] = user.id
         session['role'] = user.role
         session['name'] = user.full_name
@@ -264,6 +324,17 @@ def send_otp_email(temp_password):
 @app.route('/api/forgot-password', methods=['POST'])
 def api_forgot_password():
     """Generate a temporary password, update admin DB record, send via email."""
+    if not (ADMIN_EMAIL and SMTP_SENDER and SMTP_APP_PASS):
+        return jsonify({'success': False, 'error': 'Email is not configured on this system. Contact your administrator.'})
+
+    ip = _client_ip()
+    now = time.time()
+    last = _forgot_last.get(ip)
+    if last and now - last < FORGOT_MIN_INTERVAL_SEC:
+        wait = int(FORGOT_MIN_INTERVAL_SEC - (now - last))
+        return jsonify({'success': False, 'error': f'Please wait {wait}s before requesting another reset.'}), 429
+    _forgot_last[ip] = now
+
     # Find the admin user
     admin = User.query.filter_by(role='admin').first()
     if not admin:
@@ -524,24 +595,87 @@ def api_sales():
         'item_count':len(s.items)} for s in pag.items],
         'total':pag.total,'pages':pag.pages})
 
-@app.route('/api/sales/<int:sid>')
-@login_required
-def api_sale(sid):
-    s = Sale.query.get_or_404(sid)
-    return jsonify({'id':s.id,'receipt_no':s.receipt_no,
+def _sale_dict(s):
+    has_payments = DebtPayment.query.filter_by(sale_id=s.id).count() > 0
+    return {'id':s.id,'receipt_no':s.receipt_no,
         'customer':{'id':s.customer.id,'name':s.customer.full_name,'phone':s.customer.phone} if s.customer else None,
         'staff':s.staff.full_name if s.staff else '',
         'subtotal':s.subtotal,'amount_paid':s.amount_paid,'balance_due':s.balance_due,
         'payment_status':s.payment_status,'payment_method':s.payment_method or 'Cash',
         'notes':s.notes,
         'date':s.created_at.strftime('%Y-%m-%d %H:%M:%S'),
-        'items':[{'product_name':i.product_name,'quantity':i.quantity,
-            'unit_price':i.unit_price,'original_price':i.original_price,'total':i.total} for i in s.items]})
+        'edited_at':s.edited_at.strftime('%Y-%m-%d %H:%M:%S') if s.edited_at else None,
+        'edited_by':s.editor.full_name if s.editor else None,
+        'has_debt_payments': has_payments,
+        'items':[{'product_id':i.product_id,'product_name':i.product_name,'quantity':i.quantity,
+            'unit_price':i.unit_price,'original_price':i.original_price,'total':i.total} for i in s.items]}
+
+@app.route('/api/sales/<int:sid>', methods=['GET','PUT'])
+@login_required
+def api_sale(sid):
+    s = Sale.query.get_or_404(sid)
+    if request.method == 'GET':
+        return jsonify(_sale_dict(s))
+
+    # ── EDIT SALE ──
+    d = request.get_json()
+    has_payments = DebtPayment.query.filter_by(sale_id=sid).count() > 0
+
+    if 'customer_id' in d: s.customer_id = d.get('customer_id') or None
+    if 'payment_method' in d: s.payment_method = d.get('payment_method', s.payment_method)
+    if 'notes' in d: s.notes = d.get('notes', '')
+
+    items = d.get('items')
+    amount_paid_given = 'amount_paid' in d
+    if items is not None or amount_paid_given:
+        if has_payments:
+            return jsonify({'success': False, 'error': 'This sale already has debt payments recorded against it, so items and amount paid are locked. Record further payments from the Debt Manager instead.'}), 400
+
+    if items is not None:
+        if not items:
+            return jsonify({'success': False, 'error': 'A sale must have at least one item'}), 400
+        # Restore stock from the sale's current items before validating the new set,
+        # so reducing a quantity (or swapping a product) doesn't false-fail on stock.
+        for old in s.items:
+            prod = Product.query.get(old.product_id)
+            if prod: prod.quantity += old.quantity
+        for item in items:
+            prod = Product.query.get(int(item['product_id']))
+            if not prod or prod.quantity < float(item['quantity']):
+                db.session.rollback()
+                return jsonify({'success': False, 'error': f'Insufficient stock for {item.get("product_name","item")}'}), 400
+        for old in list(s.items):
+            db.session.delete(old)
+        db.session.flush()
+        subtotal = 0.0
+        for item in items:
+            prod = Product.query.get(int(item['product_id']))
+            prod.quantity -= float(item['quantity'])
+            total = float(item['total'])
+            subtotal += total
+            si = SaleItem(sale_id=s.id, product_id=prod.id,
+                product_name=item['product_name'], quantity=float(item['quantity']),
+                unit_price=float(item['unit_price']), original_price=float(item.get('original_price', item['unit_price'])),
+                total=total)
+            db.session.add(si)
+        s.subtotal = subtotal
+
+    if items is not None or amount_paid_given:
+        amount_paid = float(d.get('amount_paid', s.amount_paid))
+        s.amount_paid = amount_paid
+        s.balance_due = max(0, s.subtotal - amount_paid)
+        s.payment_status = 'Paid' if s.balance_due <= 0 else ('Partial' if amount_paid > 0 else 'Credit')
+
+    s.edited_at = datetime.utcnow()
+    s.edited_by = session['user_id']
+    db.session.commit()
+    return jsonify({'success': True, 'sale': _sale_dict(s)})
 
 # ─── API: STAFF ───────────────────────────────────────────
 
 @app.route('/api/staff', methods=['GET','POST'])
 @login_required
+@admin_required
 def api_staff():
     if request.method == 'POST':
         d = request.get_json()
@@ -556,6 +690,7 @@ def api_staff():
 
 @app.route('/api/staff/<int:uid>', methods=['PUT','DELETE'])
 @login_required
+@admin_required
 def api_staff_member(uid):
     u = User.query.get_or_404(uid)
     if request.method == 'DELETE':
@@ -671,6 +806,14 @@ def migrate_db():
             cur.execute("ALTER TABLE sale ADD COLUMN payment_method VARCHAR(20) DEFAULT 'Cash'")
             conn.commit()
             print("✅ Migrated: added payment_method column to sale table")
+        if 'edited_at' not in cols:
+            cur.execute("ALTER TABLE sale ADD COLUMN edited_at DATETIME")
+            conn.commit()
+            print("✅ Migrated: added edited_at column to sale table")
+        if 'edited_by' not in cols:
+            cur.execute("ALTER TABLE sale ADD COLUMN edited_by INTEGER")
+            conn.commit()
+            print("✅ Migrated: added edited_by column to sale table")
         # Check if default admin has scrypt hash and update it to pbkdf2 to avoid 25s slow startup login
         cur.execute("SELECT password_hash FROM user WHERE username='admin'")
         row = cur.fetchone()

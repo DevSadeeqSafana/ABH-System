@@ -1,0 +1,16 @@
+# Database (contains real business/customer data)
+instance/*.db
+instance/*.db-journal
+*.db
+
+# Local secrets / config (auto-generated, never commit)
+instance/config.json
+
+# Auto-generated shortcut file
+CONNECT_FROM_OTHER_DEVICE.html
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/

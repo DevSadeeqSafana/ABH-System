@@ -115,6 +115,33 @@ TROUBLESHOOTING:
   SQLite handles millions of records — suitable for 10+ years of use.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  EMAIL SETUP (for "Forgot Password")
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  The admin "Forgot Password" email is OFF by default — no email
+  credentials are stored in this codebase (that is intentional: this
+  code may be shared/hosted publicly, and secrets must never be
+  committed to it).
+
+  To enable it, create instance/config.json (this file is git-ignored
+  and stays only on your machine) with:
+
+      {
+        "admin_email": "your-admin-inbox@example.com",
+        "smtp_sender": "the-gmail-account-that-sends@example.com",
+        "smtp_app_pass": "your gmail app password"
+      }
+
+  Use a Gmail "App Password" (Google Account → Security → App
+  Passwords), never your real Gmail login password. You can also set
+  these as environment variables instead (ABH_ADMIN_EMAIL,
+  ABH_SMTP_SENDER, ABH_SMTP_APP_PASS) if you prefer.
+
+  ⚠️  If this system was ever set up with email credentials written
+  directly into app.py, treat that Gmail app password as compromised
+  and regenerate it in your Google Account immediately.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   ABH Worldwide Multipurpose Company
   Built with Python Flask + SQLite
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
