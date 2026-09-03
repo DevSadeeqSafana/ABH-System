@@ -1172,11 +1172,26 @@ def migrate_db():
                     cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_types[col]}")
                     conn.commit()
                     print(f"✅ Migrated: added {col} column to {table} table")
-            if 'uid' not in tcols:
-                cur.execute(f"SELECT id FROM {table} WHERE uid IS NULL")
-                for (rid,) in cur.fetchall():
+            # Backfill NULLs unconditionally (not just right after ALTER TABLE) so a
+            # database that already went through an earlier, incomplete version of
+            # this migration also gets fixed up, not just brand-new column adds.
+            cur.execute(f"SELECT id FROM {table} WHERE uid IS NULL")
+            uid_rows = cur.fetchall()
+            if uid_rows:
+                for (rid,) in uid_rows:
                     cur.execute(f"UPDATE {table} SET uid=? WHERE id=?", (str(uuid.uuid4()), rid))
                 conn.commit()
+                print(f"✅ Migrated: backfilled uid on {len(uid_rows)} existing {table} row(s)")
+            if 'updated_at' in needed:
+                cur.execute(f"SELECT COUNT(*) FROM {table} WHERE updated_at IS NULL")
+                null_count = cur.fetchone()[0]
+                if null_count:
+                    cur.execute(
+                        f"UPDATE {table} SET updated_at=? WHERE updated_at IS NULL",
+                        (datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S.%f'),)
+                    )
+                    conn.commit()
+                    print(f"✅ Migrated: backfilled updated_at on {null_count} existing {table} row(s)")
 
         # Check if default admin has scrypt hash and update it to pbkdf2 to avoid 25s slow startup login
         cur.execute("SELECT password_hash FROM user WHERE username='admin'")
